@@ -10,6 +10,7 @@ import rateLimit from 'express-rate-limit';
 
 import MenuItem, { MENU_CATEGORIES } from './models/MenuItem.js';
 import Order from './models/Order.js';
+import OrderCounter from './models/OrderCounter.js';
 import Admin from './models/Admin.js';
 import Offer from './models/Offer.js';
 import { verifyAdmin } from './middleware/auth.js';
@@ -34,10 +35,28 @@ const ownerCookieOptions = {
   path: '/',
 };
 
-function generateOrderNumber(digits = 4) {
-  const min = 10 ** (digits - 1);
-  const max = 9 * min;
-  return `SP-${Math.floor(min + Math.random() * max)}`;
+// Cafe local timezone offset matching JS Date#getTimezoneOffset() (IST UTC+05:30 = -330)
+const CAFE_TZ_OFFSET_MINUTES = Number.isFinite(Number(process.env.CAFE_TZ_OFFSET_MINUTES))
+  ? Math.trunc(Number(process.env.CAFE_TZ_OFFSET_MINUTES))
+  : -330;
+
+function getCafeDateParts(nowMs = Date.now(), tzOffsetMinutes = CAFE_TZ_OFFSET_MINUTES) {
+  const shifted = new Date(nowMs - tzOffsetMinutes * 60 * 1000);
+  const year = String(shifted.getUTCFullYear()).padStart(4, '0');
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(shifted.getUTCDate()).padStart(2, '0');
+  return { dateKey: `${year}-${month}-${day}`, day, month, year };
+}
+
+async function generateNextOrderNumber() {
+  const { dateKey, day, month } = getCafeDateParts();
+  const counter = await OrderCounter.findOneAndUpdate(
+    { _id: dateKey },
+    { $inc: { seq: 1 } },
+    { new: true, upsert: true }
+  );
+  const seqStr = String(counter.seq).padStart(2, '0');
+  return `SP-${day}${month}${seqStr}`;
 }
 
 function normalizeCode(raw) {
@@ -581,7 +600,7 @@ app.post('/api/orders', async (req, res) => {
 
     let order = null;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const orderNumber = generateOrderNumber(attempt < 3 ? 4 : 6);
+      const orderNumber = await generateNextOrderNumber();
       try {
         order = await Order.create({
           orderNumber,

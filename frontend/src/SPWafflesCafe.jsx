@@ -1174,9 +1174,18 @@ export default function SPWafflesCafe() {
           return next;
         });
       } else {
+        const now = new Date();
+        const dd = String(now.getDate()).padStart(2, '0');
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const prefix = `SP-${dd}${mm}`;
+        const existingSeqs = orders
+          .filter((o) => typeof o.orderNumber === 'string' && o.orderNumber.startsWith(prefix))
+          .map((o) => Number(o.orderNumber.slice(prefix.length)))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const nextSeq = existingSeqs.length > 0 ? Math.max(...existingSeqs) + 1 : 1;
         const localOrder = {
           _id: `local-${Date.now()}`,
-          orderNumber: `SP-${Math.floor(1000 + Math.random() * 9000)}`,
+          orderNumber: `${prefix}${String(nextSeq).padStart(2, '0')}`,
           tableNumber: selectedTable,
           customerName: payload.customerName,
           items: cart.map((c) => ({ ...c, lineTotal: c.unitPrice * c.qty })),
