@@ -87,6 +87,41 @@ function formatOfferTag(offer) {
     : `₹${offer.discountValue} OFF`;
 }
 
+function getLocalDateKey(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function getYesterdayDateKey() {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  return getLocalDateKey(d);
+}
+
+function formatOrderDateTime(dateInput) {
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function isOrderCompletedForClear(order) {
+  return (
+    order?.kitchenStatus === 'SERVED' &&
+    order?.payment?.status === 'PAID' &&
+    !order?.hiddenFromKitchen
+  );
+}
+
 const FALLBACK_MENU = [
   {
     _id: 'mp-1',
@@ -480,6 +515,21 @@ export default function SPWafflesCafe() {
   const [settingsPwdMsg, setSettingsPwdMsg] = useState({ text: '', isError: false });
 
   const [orders, setOrders] = useState([]);
+  const [confirmClearCompleted, setConfirmClearCompleted] = useState(false);
+  const [clearingCompleted, setClearingCompleted] = useState(false);
+  const [historyDateFilter, setHistoryDateFilter] = useState('today');
+  const [historyCustomDate, setHistoryCustomDate] = useState(() => getLocalDateKey());
+  const [historyOrders, setHistoryOrders] = useState([]);
+  const [historySummary, setHistorySummary] = useState({
+    totalOrders: 0,
+    totalRevenue: 0,
+    paidOrders: 0,
+    pendingOrders: 0,
+    cancelledOrders: 0,
+  });
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const prevOrderCountRef = useRef(0);
 
   useEffect(() => {
@@ -632,6 +682,111 @@ export default function SPWafflesCafe() {
     }, 1000);
     return () => clearInterval(timer);
   }, [showLoginModal, otpSecondsLeft, resendSecondsLeft]);
+
+  useEffect(() => {
+    if (!ownerViewActive || !ownerLoggedIn || ownerTab !== 'history' || !backendLive) return;
+    if (historyDateFilter === 'custom' && !/^\d{4}-\d{2}-\d{2}$/.test(historyCustomDate)) return;
+
+    let cancelled = false;
+    const params = new URLSearchParams({
+      dateFilter: historyDateFilter,
+      tzOffset: String(new Date().getTimezoneOffset()),
+    });
+    if (historyDateFilter === 'custom') {
+      params.set('date', historyCustomDate);
+    }
+
+    const loadHistory = async () => {
+      setHistoryLoading(true);
+      setHistoryError('');
+      try {
+        const res = await fetch(`${API_BASE}/api/owner/orders/history?${params.toString()}`, {
+          credentials: 'include',
+        });
+        if (res.status === 401) {
+          if (!cancelled) {
+            setOwnerLoggedIn(false);
+            setOwnerViewActive(false);
+            setOrders([]);
+            setHistoryOrders([]);
+            prevOrderCountRef.current = 0;
+            setLoginError('Session expired. Please sign in again.');
+            setAuthModalMode('login');
+            setShowLoginModal(true);
+          }
+          return;
+        }
+        const data = await safeJson(res);
+        if (!res.ok) {
+          if (!cancelled) {
+            setHistoryError(data.error || 'Failed to load order history.');
+          }
+          return;
+        }
+        if (!cancelled) {
+          setHistoryOrders(Array.isArray(data.orders) ? data.orders : []);
+          setHistorySummary(
+            data.summary || {
+              totalOrders: 0,
+              totalRevenue: 0,
+              paidOrders: 0,
+              pendingOrders: 0,
+              cancelledOrders: 0,
+            }
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setHistoryError('Connection issue while loading order history.');
+        }
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
+      }
+    };
+
+    loadHistory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    ownerViewActive,
+    ownerLoggedIn,
+    ownerTab,
+    backendLive,
+    historyDateFilter,
+    historyCustomDate,
+    historyRefreshKey,
+    orders.length,
+  ]);
+
+  const offlineHistory = useMemo(() => {
+    const targetKey =
+      historyDateFilter === 'today'
+        ? getLocalDateKey()
+        : historyDateFilter === 'yesterday'
+        ? getYesterdayDateKey()
+        : historyCustomDate;
+    const filtered = orders.filter((o) => {
+      if (!targetKey) return true;
+      return getLocalDateKey(o.createdAt) === targetKey;
+    });
+    const summary = filtered.reduce(
+      (acc, ord) => {
+        acc.totalOrders += 1;
+        if (ord.kitchenStatus === 'CANCELLED') acc.cancelledOrders += 1;
+        else if (ord.payment?.status === 'PAID') {
+          acc.paidOrders += 1;
+          acc.totalRevenue += Number(ord.bill?.grandTotal) || 0;
+        } else {
+          acc.pendingOrders += 1;
+        }
+        return acc;
+      },
+      { totalOrders: 0, totalRevenue: 0, paidOrders: 0, pendingOrders: 0, cancelledOrders: 0 }
+    );
+    return { orders: filtered, summary };
+  }, [orders, historyDateFilter, historyCustomDate]);
 
   const filteredMenu = useMemo(() => {
     if (activeCategory === 'All') return menuItems;
@@ -1306,10 +1461,68 @@ export default function SPWafflesCafe() {
     setOwnerLoggedIn(false);
     setOwnerViewActive(false);
     setOrders([]);
+    setHistoryOrders([]);
+    setHistoryError('');
+    setConfirmClearCompleted(false);
     prevOrderCountRef.current = 0;
     resetAuthModalState('login');
     setLoginError('Session expired. Please sign in again.');
     setShowLoginModal(true);
+  };
+
+  const handleClearCompletedOrders = async () => {
+    setOwnerError('');
+    setConfirmClearCompleted(false);
+
+    if (backendLive) {
+      setClearingCompleted(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/owner/orders/clear-completed`, {
+          method: 'POST',
+          credentials: 'include',
+        });
+        if (res.status === 401) {
+          handleOwnerUnauthorized();
+          return;
+        }
+        const data = await safeJson(res);
+        if (!res.ok) {
+          setOwnerError(data.error || 'Failed to clear completed orders.');
+          return;
+        }
+        setOrders((prev) => {
+          const next = prev.filter((o) => !isOrderCompletedForClear(o));
+          prevOrderCountRef.current = next.length;
+          return next;
+        });
+        setHistoryRefreshKey((k) => k + 1);
+        flashOwnerSuccess(
+          data.message ||
+            'Completed orders cleared from Kitchen and kept safely in Order History.'
+        );
+      } catch {
+        setOwnerError('Network error while clearing completed orders.');
+      } finally {
+        setClearingCompleted(false);
+      }
+      return;
+    }
+
+    const count = orders.filter(isOrderCompletedForClear).length;
+    setOrders((prev) => {
+      const updated = prev.map((o) =>
+        isOrderCompletedForClear(o)
+          ? { ...o, hiddenFromKitchen: true, clearedFromKitchenAt: new Date().toISOString() }
+          : o
+      );
+      prevOrderCountRef.current = updated.filter((o) => !o.hiddenFromKitchen).length;
+      return updated;
+    });
+    flashOwnerSuccess(
+      count > 0
+        ? `Cleared ${count} completed ${count === 1 ? 'order' : 'orders'} from Kitchen (preview mode). Kept in Order History.`
+        : 'No completed (served & paid) orders to clear.'
+    );
   };
 
   const updateOrderStatus = async (orderId, patch) => {
@@ -1725,8 +1938,27 @@ export default function SPWafflesCafe() {
   };
 
   if (ownerViewActive && ownerLoggedIn) {
+    const activeKitchenOrders = orders.filter((o) => !o.hiddenFromKitchen);
+    const completedReadyToClearCount = activeKitchenOrders.filter(isOrderCompletedForClear).length;
+    const isCustomDateInvalid =
+      historyDateFilter === 'custom' && !/^\d{4}-\d{2}-\d{2}$/.test(historyCustomDate);
+    const displayedHistoryOrders = isCustomDateInvalid
+      ? []
+      : backendLive
+      ? historyOrders
+      : offlineHistory.orders;
+    const displayedHistorySummary = isCustomDateInvalid
+      ? { totalOrders: 0, totalRevenue: 0, paidOrders: 0, pendingOrders: 0, cancelledOrders: 0 }
+      : backendLive
+      ? historySummary
+      : offlineHistory.summary;
+    const displayedHistoryError = isCustomDateInvalid
+      ? 'Please select a valid date.'
+      : backendLive
+      ? historyError
+      : '';
     const activeTableMap = Array.from({ length: TOTAL_TABLES }, (_, idx) => idx + 1).map((tNo) => {
-      const tableOrders = orders.filter(
+      const tableOrders = activeKitchenOrders.filter(
         (o) => o.tableNumber === tNo && !o.tableCleared && o.kitchenStatus !== 'CANCELLED'
       );
       const dueAmount = tableOrders
@@ -1776,6 +2008,11 @@ export default function SPWafflesCafe() {
                   setOwnerSuccess('');
                   setConfirmDeleteOfferId(null);
                   setConfirmDeleteMenuItemId(null);
+                  setConfirmClearCompleted(false);
+                  setHistoryOrders([]);
+                  setHistoryError('');
+                  setHistoryDateFilter('today');
+                  setHistoryCustomDate(getLocalDateKey());
                   setPriceDrafts({});
                   setSettingsEmail('');
                   setSettingsEmailPassword('');
@@ -1821,14 +2058,14 @@ export default function SPWafflesCafe() {
             </div>
           )}
 
-          <div className="mb-5 grid grid-cols-2 sm:grid-cols-5 gap-1.5 sm:gap-2 rounded-2xl sm:rounded-full border border-[#D95B00]/50 bg-[#181310] p-1.5">
+          <div className="mb-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 sm:gap-2 rounded-2xl lg:rounded-full border border-[#D95B00]/50 bg-[#181310] p-1.5">
             <button
               onClick={() => setOwnerTab('orders')}
               className={`rounded-full py-2.5 px-2 text-xs sm:text-sm font-bold transition ${
                 ownerTab === 'orders' ? 'bg-[#D95B00] text-white' : 'text-[#D8C7B8] hover:text-white'
               }`}
             >
-              Kitchen ({orders.filter((o) => o.kitchenStatus !== 'SERVED' && o.kitchenStatus !== 'CANCELLED').length})
+              Kitchen ({activeKitchenOrders.filter((o) => o.kitchenStatus !== 'SERVED' && o.kitchenStatus !== 'CANCELLED').length})
             </button>
             <button
               onClick={() => setOwnerTab('tables')}
@@ -1837,6 +2074,14 @@ export default function SPWafflesCafe() {
               }`}
             >
               Tables (1–{TOTAL_TABLES})
+            </button>
+            <button
+              onClick={() => setOwnerTab('history')}
+              className={`rounded-full py-2.5 px-2 text-xs sm:text-sm font-bold transition ${
+                ownerTab === 'history' ? 'bg-[#D95B00] text-white' : 'text-[#D8C7B8] hover:text-white'
+              }`}
+            >
+              History
             </button>
             <button
               onClick={() => setOwnerTab('menu')}
@@ -1856,7 +2101,7 @@ export default function SPWafflesCafe() {
             </button>
             <button
               onClick={() => setOwnerTab('settings')}
-              className={`col-span-2 sm:col-span-1 rounded-full py-2.5 px-2 text-xs sm:text-sm font-bold transition ${
+              className={`rounded-full py-2.5 px-2 text-xs sm:text-sm font-bold transition ${
                 ownerTab === 'settings' ? 'bg-[#D95B00] text-white' : 'text-[#D8C7B8] hover:text-white'
               }`}
             >
@@ -1865,13 +2110,62 @@ export default function SPWafflesCafe() {
           </div>
 
           {ownerTab === 'orders' && (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {orders.length === 0 ? (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-[#D95B00]/30 bg-[#181310] px-4 py-3">
+                <div className="text-xs text-[#C9B9AC]">
+                  <span className="font-bold text-white">Active Kitchen Orders:</span>{' '}
+                  {activeKitchenOrders.length}
+                  <span className="mx-2 text-white/25">•</span>
+                  <span className="text-emerald-300 font-semibold">
+                    {completedReadyToClearCount} completed (served &amp; paid)
+                  </span>
+                  <p className="mt-0.5 text-[11px] text-[#9E8F82]">
+                    Clearing removes only served &amp; paid orders from Kitchen — all records stay saved in Order History.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {confirmClearCompleted ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={clearingCompleted}
+                        onClick={handleClearCompletedOrders}
+                        className="rounded-full bg-[#D95B00] px-4 py-2 text-xs font-bold text-white hover:bg-[#E87A24] disabled:opacity-40 transition"
+                      >
+                        {clearingCompleted
+                          ? 'Clearing...'
+                          : `Confirm Clear (${completedReadyToClearCount})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearCompleted(false)}
+                        className="rounded-full border border-white/20 px-3.5 py-2 text-xs font-semibold text-[#C9B9AC] hover:text-white transition"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={completedReadyToClearCount === 0 || clearingCompleted}
+                      onClick={() => setConfirmClearCompleted(true)}
+                      className="rounded-full border border-[#D95B00]/60 bg-[#14110F] px-4 py-2 text-xs font-bold text-[#E87A24] hover:bg-[#D95B00] hover:text-white disabled:opacity-40 disabled:hover:bg-[#14110F] disabled:hover:text-[#E87A24] transition"
+                    >
+                      Clear Completed Orders
+                      {completedReadyToClearCount > 0 ? ` (${completedReadyToClearCount})` : ''}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {activeKitchenOrders.length === 0 ? (
                 <div className="md:col-span-2 xl:col-span-3 rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-10 text-center text-sm text-[#C9B9AC]">
-                  No orders yet. Dine-in orders from customers will appear here with Table Number.
+                  No active orders on Kitchen. New dine-in orders will appear here, and past orders remain in the History tab.
                 </div>
               ) : (
-                orders.map((ord) => {
+                activeKitchenOrders.map((ord) => {
                   const unresolvedAlerts = (ord.serviceAlerts || []).filter((a) => !a.resolved);
                   return (
                     <div
@@ -1998,6 +2292,213 @@ export default function SPWafflesCafe() {
                     </div>
                   );
                 })
+              )}
+              </div>
+            </div>
+          )}
+
+          {ownerTab === 'history' && (
+            <div className="space-y-5">
+              <div className="rounded-2xl border border-[#D95B00]/40 bg-[#181310] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-serif text-lg sm:text-xl font-bold text-[#E87A24]">
+                      Order History
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[#C9B9AC]">
+                      All orders are permanently stored in MongoDB — filter by Today, Yesterday, or any Custom Date.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { id: 'today', label: 'Today' },
+                      { id: 'yesterday', label: 'Yesterday' },
+                      { id: 'custom', label: 'Custom Date' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setHistoryDateFilter(opt.id)}
+                        className={`rounded-full px-4 py-2 text-xs font-bold border transition ${
+                          historyDateFilter === opt.id
+                            ? 'border-[#D95B00] bg-[#D95B00] text-white'
+                            : 'border-[#D95B00]/40 bg-[#14110F] text-[#D8C7B8] hover:border-[#D95B00] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+
+                    {historyDateFilter === 'custom' && (
+                      <input
+                        type="date"
+                        value={historyCustomDate}
+                        onChange={(e) => setHistoryCustomDate(e.target.value)}
+                        aria-label="Select custom order history date"
+                        className="rounded-full border border-[#D95B00]/50 bg-[#14110F] px-3.5 py-1.5 text-xs font-semibold text-white focus:border-[#D95B00] focus:outline-none [color-scheme:dark]"
+                      />
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setHistoryRefreshKey((k) => k + 1)}
+                      disabled={historyLoading}
+                      className="rounded-full border border-white/15 bg-[#14110F] px-3.5 py-2 text-xs font-semibold text-[#F5EFEA] hover:border-[#D95B00] disabled:opacity-40 transition"
+                    >
+                      {historyLoading ? 'Loading...' : 'Refresh'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                  <div className="rounded-xl border border-white/10 bg-[#14110F] p-3.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#9E8F82]">
+                      Total Orders
+                    </p>
+                    <p className="mt-1 text-xl font-extrabold text-white">
+                      {displayedHistorySummary.totalOrders}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#14110F] p-3.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#9E8F82]">
+                      Paid Revenue
+                    </p>
+                    <p className="mt-1 text-xl font-extrabold text-[#E87A24]">
+                      ₹{displayedHistorySummary.totalRevenue}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#14110F] p-3.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#9E8F82]">
+                      Paid Orders
+                    </p>
+                    <p className="mt-1 text-xl font-extrabold text-emerald-300">
+                      {displayedHistorySummary.paidOrders}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#14110F] p-3.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#9E8F82]">
+                      Pending / Unpaid
+                    </p>
+                    <p className="mt-1 text-xl font-extrabold text-amber-300">
+                      {displayedHistorySummary.pendingOrders}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {displayedHistoryError && (
+                <div className="rounded-xl border border-rose-400/40 bg-rose-500/20 px-4 py-2.5 text-xs font-semibold text-rose-200">
+                  {displayedHistoryError}
+                </div>
+              )}
+
+              {historyLoading && backendLive ? (
+                <div className="rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-10 text-center text-sm text-[#C9B9AC]">
+                  Loading order history...
+                </div>
+              ) : displayedHistoryOrders.length === 0 ? (
+                <div className="rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-10 text-center text-sm text-[#C9B9AC]">
+                  No orders found for{' '}
+                  {historyDateFilter === 'today'
+                    ? 'today'
+                    : historyDateFilter === 'yesterday'
+                    ? 'yesterday'
+                    : historyCustomDate || 'the selected date'}
+                  .
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {displayedHistoryOrders.map((ord) => (
+                    <div
+                      key={ord._id}
+                      className="rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-4 shadow flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-white/10 pb-3">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full bg-[#D95B00] px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+                                TABLE {ord.tableNumber}
+                              </span>
+                              <span className="font-bold text-sm text-white">
+                                {ord.orderNumber}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#F5EFEA]">
+                              Customer:{' '}
+                              <span className="font-semibold text-white">
+                                {ord.customerName || 'Guest'}
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-[#9E8F82]">
+                              {formatOrderDateTime(ord.createdAt)}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-col items-end gap-1.5 text-[11px] font-semibold">
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 ${
+                                ord.payment?.status === 'PAID'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-[#D95B00]/20 text-[#E87A24]'
+                              }`}
+                            >
+                              {ord.payment?.method === 'ONLINE_UPI' ? 'UPI' : 'CASH'} •{' '}
+                              {ord.payment?.status || 'PENDING'}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2.5 py-0.5 ${
+                                ord.kitchenStatus === 'CANCELLED'
+                                  ? 'border-rose-400/50 text-rose-300'
+                                  : ord.kitchenStatus === 'SERVED'
+                                  ? 'border-emerald-400/40 text-emerald-300'
+                                  : 'border-[#D95B00]/50 text-[#F5EFEA]'
+                              }`}
+                            >
+                              {ord.kitchenStatus}
+                            </span>
+                          </div>
+                        </div>
+
+                        <ul className="mt-3 space-y-1.5 text-sm">
+                          {(ord.items || []).map((item, i) => (
+                            <li key={i} className="flex justify-between gap-2 text-[#F5EFEA]">
+                              <span className="min-w-0">
+                                <strong>{item.qty}x</strong> {item.name}{' '}
+                                <span className="text-xs text-[#C9B9AC]">({item.variant})</span>
+                              </span>
+                              <span className="shrink-0">₹{item.lineTotal}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3 text-xs">
+                        <div className="text-[#D8C7B8] space-y-0.5">
+                          {ord.bill?.discountAmount > 0 && (
+                            <p className="text-[11px] text-emerald-300">
+                              Subtotal ₹{ord.bill.subtotal} • Offer {ord.bill.offerCode || ''} -₹
+                              {ord.bill.discountAmount}
+                            </p>
+                          )}
+                          <p>
+                            Total:{' '}
+                            <strong className="text-sm text-[#E87A24]">
+                              ₹{ord.bill?.grandTotal ?? 0}
+                            </strong>
+                          </p>
+                        </div>
+
+                        {ord.hiddenFromKitchen && (
+                          <span className="rounded-full border border-white/15 bg-[#14110F] px-2.5 py-1 text-[10px] font-semibold text-[#C9B9AC]">
+                            Cleared from Kitchen
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           )}

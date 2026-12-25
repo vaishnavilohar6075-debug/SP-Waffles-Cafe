@@ -1116,14 +1116,167 @@ app.post('/api/owner/register-email', verifyAdmin, accountUpdateLimiter, async (
   }
 });
 
-// 9. Protected Owner Orders & Tables
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function parseTimezoneOffsetMinutes(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(-840, Math.min(840, Math.trunc(num)));
+}
+
+function getLocalDayRangeUtc(year, monthOneBased, day, tzOffsetMinutes) {
+  const probe = new Date(Date.UTC(year, monthOneBased - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== monthOneBased - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const startMs = Date.UTC(year, monthOneBased - 1, day, 0, 0, 0, 0) + tzOffsetMinutes * 60 * 1000;
+  return {
+    start: new Date(startMs),
+    end: new Date(startMs + DAY_MS),
+    dateKey: `${String(year).padStart(4, '0')}-${String(monthOneBased).padStart(2, '0')}-${String(
+      day
+    ).padStart(2, '0')}`,
+  };
+}
+
+function resolveHistoryDateRange(dateFilterRaw, customDateRaw, tzOffsetRaw) {
+  const filter = String(dateFilterRaw || 'today').trim().toLowerCase();
+  const tzOffsetMinutes = parseTimezoneOffsetMinutes(tzOffsetRaw);
+
+  if (filter === 'all') {
+    return { ok: true, filter: 'all', dateKey: 'all', query: {} };
+  }
+
+  if (filter === 'today' || filter === 'yesterday') {
+    const shiftedNow = new Date(Date.now() - tzOffsetMinutes * 60 * 1000);
+    if (filter === 'yesterday') {
+      shiftedNow.setUTCDate(shiftedNow.getUTCDate() - 1);
+    }
+    const range = getLocalDayRangeUtc(
+      shiftedNow.getUTCFullYear(),
+      shiftedNow.getUTCMonth() + 1,
+      shiftedNow.getUTCDate(),
+      tzOffsetMinutes
+    );
+    return {
+      ok: true,
+      filter,
+      dateKey: range.dateKey,
+      query: { createdAt: { $gte: range.start, $lt: range.end } },
+    };
+  }
+
+  if (filter === 'custom') {
+    const dateStr = String(customDateRaw || '').trim();
+    if (!DATE_KEY_REGEX.test(dateStr)) {
+      return { ok: false, error: 'Please select a valid date (YYYY-MM-DD).' };
+    }
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const range = getLocalDayRangeUtc(y, m, d, tzOffsetMinutes);
+    if (!range) {
+      return { ok: false, error: 'Invalid calendar date selected.' };
+    }
+    return {
+      ok: true,
+      filter: 'custom',
+      dateKey: range.dateKey,
+      query: { createdAt: { $gte: range.start, $lt: range.end } },
+    };
+  }
+
+  return { ok: false, error: 'Invalid date filter. Use today, yesterday, custom, or all.' };
+}
+
+// 9. Protected Owner Orders, History & Tables
 app.get('/api/owner/orders', verifyAdmin, async (req, res) => {
   try {
-    const orders = await Order.find({}).sort({ createdAt: -1 }).limit(100);
+    const includeCleared = String(req.query?.includeCleared || '').toLowerCase() === 'true';
+    const filter = includeCleared ? {} : { hiddenFromKitchen: { $ne: true } };
+    const orders = await Order.find(filter).sort({ createdAt: -1 }).limit(100);
     res.json(orders);
   } catch (err) {
     console.error('Load orders error:', err);
     res.status(500).json({ error: 'Failed to load orders' });
+  }
+});
+
+app.get('/api/owner/orders/history', verifyAdmin, async (req, res) => {
+  try {
+    const { dateFilter, date, tzOffset } = req.query || {};
+    const resolved = resolveHistoryDateRange(dateFilter, date, tzOffset);
+    if (!resolved.ok) {
+      return res.status(400).json({ error: resolved.error });
+    }
+
+    const orders = await Order.find(resolved.query).sort({ createdAt: -1 }).limit(500);
+
+    const summary = orders.reduce(
+      (acc, ord) => {
+        acc.totalOrders += 1;
+        const isCancelled = ord.kitchenStatus === 'CANCELLED';
+        const isPaid = ord.payment?.status === 'PAID';
+        const grandTotal = Number(ord.bill?.grandTotal) || 0;
+
+        if (isCancelled) {
+          acc.cancelledOrders += 1;
+        } else if (isPaid) {
+          acc.paidOrders += 1;
+          acc.totalRevenue += grandTotal;
+        } else {
+          acc.pendingOrders += 1;
+        }
+        return acc;
+      },
+      { totalOrders: 0, totalRevenue: 0, paidOrders: 0, pendingOrders: 0, cancelledOrders: 0 }
+    );
+
+    return res.json({
+      filter: resolved.filter,
+      date: resolved.dateKey,
+      summary,
+      orders,
+    });
+  } catch (err) {
+    console.error('Load order history error:', err);
+    return res.status(500).json({ error: 'Failed to load order history.' });
+  }
+});
+
+app.post('/api/owner/orders/clear-completed', verifyAdmin, async (req, res) => {
+  try {
+    // Only archive orders that are BOTH served AND paid.
+    // Never delete from MongoDB and never clear pending, preparing, ready, unpaid, or cancelled orders.
+    const result = await Order.updateMany(
+      {
+        kitchenStatus: 'SERVED',
+        'payment.status': 'PAID',
+        hiddenFromKitchen: { $ne: true },
+      },
+      {
+        $set: {
+          hiddenFromKitchen: true,
+          clearedFromKitchenAt: new Date(),
+        },
+      }
+    );
+
+    const clearedCount = Number(result?.modifiedCount) || 0;
+    return res.json({
+      ok: true,
+      clearedCount,
+      message:
+        clearedCount > 0
+          ? `Cleared ${clearedCount} completed ${clearedCount === 1 ? 'order' : 'orders'} from Kitchen. Kept safely in Order History.`
+          : 'No completed (served & paid) orders to clear.',
+    });
+  } catch (err) {
+    console.error('Clear completed orders error:', err);
+    return res.status(500).json({ error: 'Failed to clear completed orders.' });
   }
 });
 

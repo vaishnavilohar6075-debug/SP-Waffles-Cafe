@@ -52,6 +52,8 @@ const orderSchema = new mongoose.Schema(
       default: 'NEW',
     },
     tableCleared: { type: Boolean, default: false },
+    hiddenFromKitchen: { type: Boolean, default: false },
+    clearedFromKitchenAt: { type: Date, default: null },
     serviceAlerts: [
       {
         type: {
@@ -69,5 +71,7 @@ const orderSchema = new mongoose.Schema(
 
 orderSchema.index({ kitchenStatus: 1, createdAt: -1 });
 orderSchema.index({ tableNumber: 1, tableCleared: 1 });
+orderSchema.index({ hiddenFromKitchen: 1, createdAt: -1 });
+orderSchema.index({ createdAt: -1 });
 
 export default mongoose.model('Order', orderSchema);
