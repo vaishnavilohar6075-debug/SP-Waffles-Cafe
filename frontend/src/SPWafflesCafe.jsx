@@ -23,8 +23,8 @@ const UPI_ID = 'shubhamp.ehs-1@okicici';
 const TOTAL_TABLES = 8;
 const OWNER_CONTACT = {
   name: 'Shubham Patil',
-  phone: '8806764504',
-  email: 'Shubhamp.ehs@gmail.com',
+  phone: '+91 8806764504',
+  email: 'shubhamp.ehs@gmail.com',
 };
 
 const CATEGORIES = [
@@ -2957,11 +2957,21 @@ export default function SPWafflesCafe() {
                 </li>
                 <li className="flex items-center gap-2.5">
                   <span className="text-[#E87A24]">●</span>
-                  <span className="font-medium">{OWNER_CONTACT.phone}</span>
+                  <a
+                    href={`tel:${OWNER_CONTACT.phone.replace(/\s+/g, '')}`}
+                    className="font-medium hover:text-[#E87A24] transition"
+                  >
+                    {OWNER_CONTACT.phone}
+                  </a>
                 </li>
                 <li className="flex items-center gap-2.5">
                   <span className="text-[#E87A24]">●</span>
-                  <span className="font-medium break-all">{OWNER_CONTACT.email}</span>
+                  <a
+                    href={`mailto:${OWNER_CONTACT.email}`}
+                    className="font-medium break-all hover:text-[#E87A24] transition"
+                  >
+                    {OWNER_CONTACT.email}
+                  </a>
                 </li>
               </ul>
             </div>
