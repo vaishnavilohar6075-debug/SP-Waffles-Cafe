@@ -2926,17 +2926,12 @@ export default function SPWafflesCafe() {
                     <h3 className="font-serif text-lg sm:text-xl font-bold text-[#E87A24]">
                       Order History
                     </h3>
-                    <p className="mt-0.5 text-xs text-[#C9B9AC]">
-                      All orders are permanently stored in MongoDB — filter by Today, Yesterday, or any Custom Date.
-                    </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     {[
                       { id: 'today', label: 'Today' },
-                      { id: 'yesterday', label: 'Yesterday' },
                       { id: 'custom', label: 'Custom Date' },
-                      { id: 'all', label: 'All Dates' },
                     ].map((opt) => (
                       <button
                         key={opt.id}
@@ -3040,10 +3035,6 @@ export default function SPWafflesCafe() {
                   No orders found for{' '}
                   {historyDateFilter === 'today'
                     ? 'today'
-                    : historyDateFilter === 'yesterday'
-                    ? 'yesterday'
-                    : historyDateFilter === 'all'
-                    ? 'any date'
                     : historyCustomDate || 'the selected date'}
                   .
                 </div>
