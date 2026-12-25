@@ -1280,6 +1280,48 @@ app.post('/api/owner/orders/clear-completed', verifyAdmin, async (req, res) => {
   }
 });
 
+app.delete('/api/owner/orders', verifyAdmin, async (req, res) => {
+  try {
+    const source = { ...(req.query || {}), ...(req.body || {}) };
+    const { dateFilter, date, tzOffset, confirmAllDates } = source;
+
+    const normalizedFilter = String(dateFilter || '').trim().toLowerCase();
+    if (!['today', 'yesterday', 'custom', 'all'].includes(normalizedFilter)) {
+      return res.status(400).json({
+        error: 'Please specify a valid dateFilter (today, yesterday, custom, or all).',
+      });
+    }
+
+    if (normalizedFilter === 'all' && String(confirmAllDates || '').trim() !== 'DELETE ALL') {
+      return res.status(400).json({
+        error: 'Extra confirmation required. Please type "DELETE ALL" to delete all orders.',
+      });
+    }
+
+    const resolved = resolveHistoryDateRange(normalizedFilter, date, tzOffset);
+    if (!resolved.ok) {
+      return res.status(400).json({ error: resolved.error });
+    }
+
+    const result = await Order.deleteMany(resolved.query);
+    const deletedCount = Number(result?.deletedCount) || 0;
+
+    return res.json({
+      ok: true,
+      filter: resolved.filter,
+      date: resolved.dateKey,
+      deletedCount,
+      message:
+        deletedCount > 0
+          ? `Permanently deleted ${deletedCount} ${deletedCount === 1 ? 'order' : 'orders'}.`
+          : 'No matching orders found to delete.',
+    });
+  } catch (err) {
+    console.error('Delete orders by date error:', err);
+    return res.status(500).json({ error: 'Failed to delete orders.' });
+  }
+});
+
 app.patch('/api/owner/orders/:id', verifyAdmin, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -1311,6 +1353,29 @@ app.patch('/api/owner/orders/:id', verifyAdmin, async (req, res) => {
   } catch (err) {
     console.error('Update order error:', err);
     return res.status(500).json({ error: 'Failed to update order' });
+  }
+});
+
+app.delete('/api/owner/orders/:id', verifyAdmin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid order ID' });
+    }
+
+    const deleted = await Order.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    return res.json({
+      ok: true,
+      deletedId: deleted._id,
+      orderNumber: deleted.orderNumber,
+      message: `Permanently deleted order ${deleted.orderNumber}.`,
+    });
+  } catch (err) {
+    console.error('Delete order error:', err);
+    return res.status(500).json({ error: 'Failed to delete order.' });
   }
 });
 

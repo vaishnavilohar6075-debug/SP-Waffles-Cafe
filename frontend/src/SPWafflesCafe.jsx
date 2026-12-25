@@ -122,6 +122,99 @@ function isOrderCompletedForClear(order) {
   );
 }
 
+const STORAGE_MUTE_KEY = 'sp_waffles_owner_sound_muted';
+const STORAGE_NOTIFS_KEY = 'sp_waffles_owner_notifications';
+const STORAGE_SEEN_IDS_KEY = 'sp_waffles_owner_seen_order_ids';
+
+function loadStoredJson(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveStoredJson(key, value) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage unavailable or quota exceeded
+  }
+}
+
+function getBrowserNotifPermission() {
+  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  return window.Notification.permission;
+}
+
+function getHistoryScopeLabel(filter, customDate) {
+  if (filter === 'today') return 'Today';
+  if (filter === 'yesterday') return 'Yesterday';
+  if (filter === 'all') return 'All Dates';
+  return customDate || 'Selected Date';
+}
+
+function getOrCreateAudioContext(ref) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!ref.current || ref.current.state === 'closed') {
+    ref.current = new AudioCtx();
+  }
+  return ref.current;
+}
+
+async function playBellChime(ctxRef) {
+  try {
+    const ctx = getOrCreateAudioContext(ctxRef);
+    if (!ctx) return 'unavailable';
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (ctx.state !== 'running') {
+      return 'blocked';
+    }
+
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 880, overtone: 1760, start: 0, duration: 0.38, gain: 0.14 },
+      { freq: 1174.66, overtone: 2349.32, start: 0.14, duration: 0.52, gain: 0.16 },
+    ];
+
+    for (const n of notes) {
+      const oscMain = ctx.createOscillator();
+      const oscOver = ctx.createOscillator();
+      const env = ctx.createGain();
+      const overGain = ctx.createGain();
+
+      oscMain.type = 'sine';
+      oscMain.frequency.setValueAtTime(n.freq, now + n.start);
+
+      oscOver.type = 'triangle';
+      oscOver.frequency.setValueAtTime(n.overtone, now + n.start);
+      overGain.gain.setValueAtTime(0.25, now + n.start);
+
+      env.gain.setValueAtTime(0.0001, now + n.start);
+      env.gain.linearRampToValueAtTime(n.gain, now + n.start + 0.015);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.duration);
+
+      oscMain.connect(env);
+      oscOver.connect(overGain);
+      overGain.connect(env);
+      env.connect(ctx.destination);
+
+      oscMain.start(now + n.start);
+      oscOver.start(now + n.start);
+      oscMain.stop(now + n.start + n.duration + 0.05);
+      oscOver.stop(now + n.start + n.duration + 0.05);
+    }
+
+    return 'played';
+  } catch {
+    return 'blocked';
+  }
+}
+
 const FALLBACK_MENU = [
   {
     _id: 'mp-1',
@@ -530,7 +623,89 @@ export default function SPWafflesCafe() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const [orderToDelete, setOrderToDelete] = useState(null);
+  const [deletingOrder, setDeletingOrder] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteConfirmText, setBulkDeleteConfirmText] = useState('');
+  const [bulkDeletingOrders, setBulkDeletingOrders] = useState(false);
+
+  // Notification Bell & Sound states
+  const [notifPanelOpen, setNotifPanelOpen] = useState(false);
+  const [orderNotifications, setOrderNotifications] = useState(() => {
+    const saved = loadStoredJson(STORAGE_NOTIFS_KEY, []);
+    return Array.isArray(saved) ? saved.slice(0, 50) : [];
+  });
+  const [soundMuted, setSoundMuted] = useState(() =>
+    Boolean(loadStoredJson(STORAGE_MUTE_KEY, false))
+  );
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [notifPermission, setNotifPermission] = useState(() => getBrowserNotifPermission());
+  const [liveNotifToast, setLiveNotifToast] = useState(null);
+
   const prevOrderCountRef = useRef(0);
+  const audioCtxRef = useRef(null);
+  const seenOrderIdsRef = useRef(new Set(loadStoredJson(STORAGE_SEEN_IDS_KEY, [])));
+  const ordersInitializedRef = useRef(false);
+  const soundMutedRef = useRef(soundMuted);
+  const notifPermissionRef = useRef(notifPermission);
+  const toastTimerRef = useRef(null);
+  const notifPanelRef = useRef(null);
+
+  useEffect(() => {
+    soundMutedRef.current = soundMuted;
+    saveStoredJson(STORAGE_MUTE_KEY, soundMuted);
+  }, [soundMuted]);
+
+  useEffect(() => {
+    notifPermissionRef.current = notifPermission;
+  }, [notifPermission]);
+
+  useEffect(() => {
+    saveStoredJson(STORAGE_NOTIFS_KEY, orderNotifications.slice(0, 50));
+  }, [orderNotifications]);
+
+  useEffect(() => {
+    if (!ownerViewActive || !ownerLoggedIn) return;
+    const unlockAudio = () => {
+      try {
+        const ctx = getOrCreateAudioContext(audioCtxRef);
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume()
+            .then(() => {
+              if (ctx.state === 'running') setAudioBlocked(false);
+            })
+            .catch(() => {});
+        } else if (ctx && ctx.state === 'running') {
+          setAudioBlocked(false);
+        }
+      } catch {
+        // Ignore unlock errors
+      }
+    };
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+  }, [ownerViewActive, ownerLoggedIn]);
+
+  useEffect(() => {
+    if (!notifPanelOpen) return;
+    const handleOutside = (e) => {
+      if (notifPanelRef.current && !notifPanelRef.current.contains(e.target)) {
+        setNotifPanelOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [notifPanelOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -605,24 +780,87 @@ export default function SPWafflesCafe() {
         .then((list) => {
           if (!Array.isArray(list)) return;
           setOwnerError('');
-          if (list.length > prevOrderCountRef.current && prevOrderCountRef.current > 0) {
-            try {
-              const AudioCtx = window.AudioContext || window.webkitAudioContext;
-              if (AudioCtx) {
-                const ctx = new AudioCtx();
-                const osc = ctx.createOscillator();
-                osc.frequency.value = 740;
-                osc.connect(ctx.destination);
-                osc.onended = () => {
-                  ctx.close().catch(() => {});
-                };
-                osc.start();
-                osc.stop(ctx.currentTime + 0.25);
+
+          const seen = seenOrderIdsRef.current;
+          const persistSeen = () => {
+            const arr = Array.from(seen).slice(-500);
+            seenOrderIdsRef.current = new Set(arr);
+            saveStoredJson(STORAGE_SEEN_IDS_KEY, arr);
+          };
+
+          if (!ordersInitializedRef.current) {
+            // Initial load / page refresh: seed existing IDs without firing duplicate notifications
+            for (const o of list) {
+              if (o?._id) seen.add(String(o._id));
+            }
+            persistSeen();
+            ordersInitializedRef.current = true;
+          } else {
+            const arrivedOrders = list.filter((o) => o?._id && !seen.has(String(o._id)));
+            if (arrivedOrders.length > 0) {
+              for (const o of arrivedOrders) {
+                seen.add(String(o._id));
               }
-            } catch {
-              // Audio blocked until user gesture
+              persistSeen();
+
+              const newEntries = arrivedOrders.map((o) => ({
+                id: String(o._id),
+                orderNumber: o.orderNumber,
+                tableNumber: o.tableNumber,
+                customerName: o.customerName || 'Guest',
+                grandTotal: o.bill?.grandTotal ?? 0,
+                createdAt: o.createdAt || new Date().toISOString(),
+                read: false,
+              }));
+
+              setOrderNotifications((prev) => {
+                const existingIds = new Set(prev.map((n) => n.id));
+                const uniqueNew = newEntries.filter((n) => !existingIds.has(n.id));
+                if (uniqueNew.length === 0) return prev;
+                return [...uniqueNew, ...prev].slice(0, 50);
+              });
+
+              const latest = newEntries[0];
+              setLiveNotifToast({
+                ...latest,
+                extraCount: newEntries.length > 1 ? newEntries.length - 1 : 0,
+              });
+              if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+              toastTimerRef.current = setTimeout(() => {
+                setLiveNotifToast(null);
+              }, 8000);
+
+              if (!soundMutedRef.current) {
+                playBellChime(audioCtxRef).then((status) => {
+                  if (status === 'blocked') {
+                    setAudioBlocked(true);
+                  } else if (status === 'played') {
+                    setAudioBlocked(false);
+                  }
+                });
+              }
+
+              if (
+                typeof window !== 'undefined' &&
+                'Notification' in window &&
+                notifPermissionRef.current === 'granted' &&
+                document.hidden
+              ) {
+                try {
+                  new window.Notification(
+                    `New Order: ${latest.orderNumber} — Table ${latest.tableNumber}`,
+                    {
+                      body: `${latest.customerName} • ₹${latest.grandTotal}`,
+                      tag: `sp-waffles-order-${latest.id}`,
+                    }
+                  );
+                } catch {
+                  // Native notification unavailable in this browser context
+                }
+              }
             }
           }
+
           prevOrderCountRef.current = list.length;
           setOrders(list);
         })
@@ -766,6 +1004,8 @@ export default function SPWafflesCafe() {
         ? getLocalDateKey()
         : historyDateFilter === 'yesterday'
         ? getYesterdayDateKey()
+        : historyDateFilter === 'all'
+        ? ''
         : historyCustomDate;
     const filtered = orders.filter((o) => {
       if (!targetKey) return true;
@@ -1464,10 +1704,192 @@ export default function SPWafflesCafe() {
     setHistoryOrders([]);
     setHistoryError('');
     setConfirmClearCompleted(false);
+    setOrderToDelete(null);
+    setBulkDeleteOpen(false);
+    setBulkDeleteConfirmText('');
+    setNotifPanelOpen(false);
+    setLiveNotifToast(null);
+    ordersInitializedRef.current = false;
     prevOrderCountRef.current = 0;
     resetAuthModalState('login');
     setLoginError('Session expired. Please sign in again.');
     setShowLoginModal(true);
+  };
+
+  const handleToggleSoundMute = async () => {
+    const nextMuted = !soundMuted;
+    setSoundMuted(nextMuted);
+    if (!nextMuted) {
+      const status = await playBellChime(audioCtxRef);
+      setAudioBlocked(status === 'blocked');
+    } else {
+      setAudioBlocked(false);
+    }
+  };
+
+  const handleEnableSoundClick = async () => {
+    const status = await playBellChime(audioCtxRef);
+    setAudioBlocked(status === 'blocked');
+  };
+
+  const handleRequestNotifPermission = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const result = await window.Notification.requestPermission();
+      setNotifPermission(result);
+    } catch {
+      // Ignore permission errors
+    }
+  };
+
+  const handleMarkNotificationRead = (id) => {
+    setOrderNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+  };
+
+  const handleMarkAllNotificationsRead = () => {
+    setOrderNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const handleConfirmDeleteOrder = async () => {
+    if (!orderToDelete) return;
+    const target = orderToDelete;
+    setOwnerError('');
+
+    if (backendLive) {
+      setDeletingOrder(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/owner/orders/${target._id}`, {
+          method: 'DELETE',
+          credentials: 'include',
+        });
+        if (res.status === 401) {
+          handleOwnerUnauthorized();
+          return;
+        }
+        const data = await safeJson(res);
+        if (!res.ok) {
+          setOwnerError(data.error || 'Failed to delete order.');
+          return;
+        }
+        setOrders((prev) => {
+          const next = prev.filter((o) => o._id !== target._id);
+          prevOrderCountRef.current = next.length;
+          return next;
+        });
+        setHistoryOrders((prev) => prev.filter((o) => o._id !== target._id));
+        setOrderNotifications((prev) => prev.filter((n) => n.id !== String(target._id)));
+        setOrderToDelete(null);
+        setHistoryRefreshKey((k) => k + 1);
+        flashOwnerSuccess(data.message || `Deleted order ${target.orderNumber}.`);
+      } catch {
+        setOwnerError('Network error while deleting order.');
+      } finally {
+        setDeletingOrder(false);
+      }
+      return;
+    }
+
+    setOrders((prev) => {
+      const next = prev.filter((o) => o._id !== target._id);
+      prevOrderCountRef.current = next.filter((o) => !o.hiddenFromKitchen).length;
+      return next;
+    });
+    setOrderNotifications((prev) => prev.filter((n) => n.id !== String(target._id)));
+    setOrderToDelete(null);
+    flashOwnerSuccess(`Deleted order ${target.orderNumber} (preview mode).`);
+  };
+
+  const handleConfirmBulkDeleteOrders = async () => {
+    if (historyDateFilter === 'all' && bulkDeleteConfirmText.trim() !== 'DELETE ALL') {
+      setOwnerError('Please type "DELETE ALL" to confirm deleting all orders.');
+      return;
+    }
+
+    setOwnerError('');
+    const scopeLabel = getHistoryScopeLabel(historyDateFilter, historyCustomDate);
+
+    if (backendLive) {
+      setBulkDeletingOrders(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/owner/orders`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            dateFilter: historyDateFilter,
+            date: historyDateFilter === 'custom' ? historyCustomDate : undefined,
+            tzOffset: new Date().getTimezoneOffset(),
+            confirmAllDates: historyDateFilter === 'all' ? bulkDeleteConfirmText.trim() : undefined,
+          }),
+        });
+        if (res.status === 401) {
+          handleOwnerUnauthorized();
+          return;
+        }
+        const data = await safeJson(res);
+        if (!res.ok) {
+          setOwnerError(data.error || 'Failed to delete orders.');
+          return;
+        }
+        const deletedIds = new Set(historyOrders.map((o) => String(o._id)));
+        setOrders((prev) => {
+          const next =
+            historyDateFilter === 'all'
+              ? []
+              : prev.filter((o) => !deletedIds.has(String(o._id)));
+          prevOrderCountRef.current = next.length;
+          return next;
+        });
+        setHistoryOrders([]);
+        setHistorySummary({
+          totalOrders: 0,
+          totalRevenue: 0,
+          paidOrders: 0,
+          pendingOrders: 0,
+          cancelledOrders: 0,
+        });
+        if (historyDateFilter === 'all') {
+          setOrderNotifications([]);
+        } else {
+          setOrderNotifications((prev) => prev.filter((n) => !deletedIds.has(String(n.id))));
+        }
+        setBulkDeleteOpen(false);
+        setBulkDeleteConfirmText('');
+        setHistoryRefreshKey((k) => k + 1);
+        flashOwnerSuccess(
+          data.message || `Deleted orders for ${scopeLabel}.`
+        );
+      } catch {
+        setOwnerError('Network error while deleting orders.');
+      } finally {
+        setBulkDeletingOrders(false);
+      }
+      return;
+    }
+
+    const targetKey =
+      historyDateFilter === 'today'
+        ? getLocalDateKey()
+        : historyDateFilter === 'yesterday'
+        ? getYesterdayDateKey()
+        : historyDateFilter === 'all'
+        ? ''
+        : historyCustomDate;
+    const deletedCount =
+      historyDateFilter === 'all'
+        ? orders.length
+        : orders.filter((o) => getLocalDateKey(o.createdAt) === targetKey).length;
+    setOrders((prev) => {
+      const next =
+        historyDateFilter === 'all'
+          ? []
+          : prev.filter((o) => getLocalDateKey(o.createdAt) !== targetKey);
+      prevOrderCountRef.current = next.filter((o) => !o.hiddenFromKitchen).length;
+      return next;
+    });
+    setBulkDeleteOpen(false);
+    setBulkDeleteConfirmText('');
+    flashOwnerSuccess(`Deleted ${deletedCount} orders for ${scopeLabel} (preview mode).`);
   };
 
   const handleClearCompletedOrders = async () => {
@@ -1987,6 +2409,151 @@ export default function SPWafflesCafe() {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              <div className="relative" ref={notifPanelRef}>
+                <button
+                  type="button"
+                  onClick={() => setNotifPanelOpen((v) => !v)}
+                  aria-label="Order notifications"
+                  className="relative flex h-9 w-9 items-center justify-center rounded-full border border-[#D95B00]/60 bg-[#181310] text-[#F5EFEA] hover:border-[#D95B00] hover:text-[#E87A24] transition"
+                >
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                  </svg>
+                  {orderNotifications.filter((n) => !n.read).length > 0 && (
+                    <span className="absolute -top-1 -right-1 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#D95B00] px-1 text-[10px] font-extrabold text-white ring-2 ring-[#14110F]">
+                      {orderNotifications.filter((n) => !n.read).length > 99
+                        ? '99+'
+                        : orderNotifications.filter((n) => !n.read).length}
+                    </span>
+                  )}
+                </button>
+
+                {notifPanelOpen && (
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-[#D95B00]/50 bg-[#181310] shadow-2xl z-50 overflow-hidden">
+                    <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+                      <div className="min-w-0">
+                        <p className="font-serif text-sm font-bold text-[#E87A24]">
+                          Order Notifications
+                        </p>
+                        <p className="text-[11px] text-[#9E8F82]">
+                          {orderNotifications.filter((n) => !n.read).length} unread
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleToggleSoundMute}
+                          className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                            soundMuted
+                              ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                              : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                          }`}
+                        >
+                          {soundMuted ? 'Muted' : 'Sound On'}
+                        </button>
+                        {orderNotifications.some((n) => !n.read) && (
+                          <button
+                            type="button"
+                            onClick={handleMarkAllNotificationsRead}
+                            className="rounded-full border border-white/15 bg-[#14110F] px-2.5 py-1 text-[11px] font-semibold text-[#F5EFEA] hover:border-[#D95B00]"
+                          >
+                            Mark all read
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(audioBlocked && !soundMuted) && (
+                      <div className="flex items-center justify-between gap-2 border-b border-amber-400/25 bg-amber-500/10 px-4 py-2 text-[11px] text-amber-200">
+                        <span>Browser blocked autoplay sound.</span>
+                        <button
+                          type="button"
+                          onClick={handleEnableSoundClick}
+                          className="shrink-0 rounded-full bg-amber-400 px-2.5 py-0.5 font-bold text-stone-950"
+                        >
+                          Enable Sound
+                        </button>
+                      </div>
+                    )}
+
+                    {notifPermission === 'default' && (
+                      <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#14110F] px-4 py-2 text-[11px] text-[#C9B9AC]">
+                        <span>Enable desktop alerts when tab is hidden?</span>
+                        <button
+                          type="button"
+                          onClick={handleRequestNotifPermission}
+                          className="shrink-0 rounded-full border border-[#D95B00]/60 px-2.5 py-0.5 font-bold text-[#E87A24] hover:bg-[#D95B00] hover:text-white transition"
+                        >
+                          Allow
+                        </button>
+                      </div>
+                    )}
+
+                    {notifPermission === 'denied' && (
+                      <div className="border-b border-white/10 bg-[#14110F] px-4 py-1.5 text-[10px] text-[#9E8F82]">
+                        Browser notifications are blocked — in-app alerts still appear here.
+                      </div>
+                    )}
+
+                    <div className="max-h-72 overflow-y-auto divide-y divide-white/10">
+                      {orderNotifications.length === 0 ? (
+                        <p className="px-4 py-8 text-center text-xs text-[#9E8F82]">
+                          No new order notifications yet.
+                        </p>
+                      ) : (
+                        orderNotifications.map((n) => (
+                          <div
+                            key={n.id}
+                            className={`px-4 py-3 text-xs transition ${
+                              n.read ? 'bg-[#181310]' : 'bg-[#D95B00]/10'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {!n.read && (
+                                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#E87A24]" />
+                                  )}
+                                  <span className="font-bold text-white">{n.orderNumber}</span>
+                                  <span className="rounded-full bg-[#D95B00]/25 px-2 py-0.5 text-[10px] font-bold text-[#E87A24]">
+                                    Table {n.tableNumber}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-[11px] text-[#C9B9AC]">
+                                  {n.customerName} • ₹{n.grandTotal}
+                                </p>
+                                <p className="mt-0.5 text-[10px] text-[#9E8F82]">
+                                  {formatOrderDateTime(n.createdAt)}
+                                </p>
+                              </div>
+                              {!n.read && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMarkNotificationRead(n.id)}
+                                  className="shrink-0 text-[10px] font-semibold text-[#E87A24] hover:underline"
+                                >
+                                  Mark read
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
                 onClick={() => setOwnerViewActive(false)}
                 className="rounded-full bg-[#D95B00] px-3.5 sm:px-4 py-2 text-xs font-bold text-white hover:bg-[#E87A24] transition"
@@ -2009,6 +2576,12 @@ export default function SPWafflesCafe() {
                   setConfirmDeleteOfferId(null);
                   setConfirmDeleteMenuItemId(null);
                   setConfirmClearCompleted(false);
+                  setOrderToDelete(null);
+                  setBulkDeleteOpen(false);
+                  setBulkDeleteConfirmText('');
+                  setNotifPanelOpen(false);
+                  setLiveNotifToast(null);
+                  ordersInitializedRef.current = false;
                   setHistoryOrders([]);
                   setHistoryError('');
                   setHistoryDateFilter('today');
@@ -2039,6 +2612,47 @@ export default function SPWafflesCafe() {
         </header>
 
         <div className="w-full px-4 sm:px-8 lg:px-12 py-5 sm:py-7">
+          {liveNotifToast && (
+            <div className="mb-4 rounded-2xl border border-[#D95B00] bg-[#D95B00]/20 px-4 py-3 text-xs text-[#F5EFEA] shadow-lg flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-[#D95B00] px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-white">
+                  New Order
+                </span>
+                <span className="font-bold text-white">
+                  {liveNotifToast.orderNumber} — Table {liveNotifToast.tableNumber}
+                </span>
+                <span className="text-[#D8C7B8]">
+                  • {liveNotifToast.customerName} (₹{liveNotifToast.grandTotal})
+                </span>
+                {liveNotifToast.extraCount > 0 && (
+                  <span className="text-[#E87A24] font-semibold">
+                    +{liveNotifToast.extraCount} more
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOwnerTab('orders');
+                    handleMarkNotificationRead(liveNotifToast.id);
+                    setLiveNotifToast(null);
+                  }}
+                  className="rounded-full bg-[#D95B00] px-3 py-1 text-[11px] font-bold text-white hover:bg-[#E87A24]"
+                >
+                  View Kitchen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLiveNotifToast(null)}
+                  className="text-[11px] font-semibold text-[#C9B9AC] hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {ownerError && (
             <div className="mb-4 rounded-xl border border-rose-400/40 bg-rose-500/20 px-4 py-2.5 text-xs font-semibold text-rose-200 flex items-center justify-between gap-2">
               <span>{ownerError}</span>
@@ -2287,6 +2901,13 @@ export default function SPWafflesCafe() {
                               Served
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setOrderToDelete(ord)}
+                            className="rounded-full border border-rose-400/40 bg-rose-500/10 px-3.5 py-2 font-bold text-rose-300 hover:bg-rose-500/20 transition"
+                          >
+                            Delete
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -2315,6 +2936,7 @@ export default function SPWafflesCafe() {
                       { id: 'today', label: 'Today' },
                       { id: 'yesterday', label: 'Yesterday' },
                       { id: 'custom', label: 'Custom Date' },
+                      { id: 'all', label: 'All Dates' },
                     ].map((opt) => (
                       <button
                         key={opt.id}
@@ -2347,6 +2969,22 @@ export default function SPWafflesCafe() {
                       className="rounded-full border border-white/15 bg-[#14110F] px-3.5 py-2 text-xs font-semibold text-[#F5EFEA] hover:border-[#D95B00] disabled:opacity-40 transition"
                     >
                       {historyLoading ? 'Loading...' : 'Refresh'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        isCustomDateInvalid ||
+                        historyLoading ||
+                        displayedHistorySummary.totalOrders === 0
+                      }
+                      onClick={() => {
+                        setBulkDeleteConfirmText('');
+                        setBulkDeleteOpen(true);
+                      }}
+                      className="rounded-full border border-rose-400/50 bg-rose-500/15 px-3.5 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/25 disabled:opacity-40 transition"
+                    >
+                      Delete All ({displayedHistorySummary.totalOrders})
                     </button>
                   </div>
                 </div>
@@ -2404,6 +3042,8 @@ export default function SPWafflesCafe() {
                     ? 'today'
                     : historyDateFilter === 'yesterday'
                     ? 'yesterday'
+                    : historyDateFilter === 'all'
+                    ? 'any date'
                     : historyCustomDate || 'the selected date'}
                   .
                 </div>
@@ -2490,11 +3130,20 @@ export default function SPWafflesCafe() {
                           </p>
                         </div>
 
-                        {ord.hiddenFromKitchen && (
-                          <span className="rounded-full border border-white/15 bg-[#14110F] px-2.5 py-1 text-[10px] font-semibold text-[#C9B9AC]">
-                            Cleared from Kitchen
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {ord.hiddenFromKitchen && (
+                            <span className="rounded-full border border-white/15 bg-[#14110F] px-2.5 py-1 text-[10px] font-semibold text-[#C9B9AC]">
+                              Cleared from Kitchen
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setOrderToDelete(ord)}
+                            className="rounded-full border border-rose-400/40 bg-rose-500/10 px-3 py-1 text-[11px] font-bold text-rose-300 hover:bg-rose-500/20 transition"
+                          >
+                            Delete
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -3151,6 +3800,159 @@ export default function SPWafflesCafe() {
             </div>
           )}
         </div>
+
+        {orderToDelete && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+            <div className="w-full max-w-sm rounded-2xl border border-rose-400/50 bg-[#181310] p-6 text-[#F5EFEA] shadow-2xl space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="font-serif text-lg font-bold text-rose-300">
+                  Delete Order Permanently?
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setOrderToDelete(null)}
+                  disabled={deletingOrder}
+                  className="text-xs text-[#C9B9AC] hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#14110F] p-3.5 text-xs space-y-1">
+                <p>
+                  Order: <strong className="text-white">{orderToDelete.orderNumber}</strong>
+                </p>
+                <p>
+                  Table: <strong className="text-[#E87A24]">Table {orderToDelete.tableNumber}</strong>
+                </p>
+                <p>
+                  Customer:{' '}
+                  <strong className="text-white">{orderToDelete.customerName || 'Guest'}</strong>
+                </p>
+                <p>
+                  Total:{' '}
+                  <strong className="text-[#E87A24]">
+                    ₹{orderToDelete.bill?.grandTotal ?? 0}
+                  </strong>
+                </p>
+              </div>
+
+              <p className="text-xs text-rose-200 leading-relaxed">
+                This will permanently delete this order from MongoDB and cannot be undone. To only
+                hide served &amp; paid orders from Kitchen, use{' '}
+                <strong className="text-white">Clear Completed Orders</strong> instead.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingOrder}
+                  onClick={() => setOrderToDelete(null)}
+                  className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-[#C9B9AC] hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingOrder}
+                  onClick={handleConfirmDeleteOrder}
+                  className="rounded-full bg-rose-600 px-5 py-2 text-xs font-bold text-white hover:bg-rose-500 disabled:opacity-50 transition"
+                >
+                  {deletingOrder ? 'Deleting...' : 'Permanently Delete'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {bulkDeleteOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+            <div className="w-full max-w-md rounded-2xl border border-rose-400/50 bg-[#181310] p-6 text-[#F5EFEA] shadow-2xl space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="font-serif text-lg font-bold text-rose-300">
+                  Delete Orders — {getHistoryScopeLabel(historyDateFilter, historyCustomDate)}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkDeleteOpen(false);
+                    setBulkDeleteConfirmText('');
+                  }}
+                  disabled={bulkDeletingOrders}
+                  className="text-xs text-[#C9B9AC] hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-rose-400/30 bg-rose-500/10 p-3.5 text-xs space-y-1.5 text-rose-100">
+                <p>
+                  You are about to permanently delete{' '}
+                  <strong className="text-white">
+                    {displayedHistorySummary.totalOrders}{' '}
+                    {displayedHistorySummary.totalOrders === 1 ? 'order' : 'orders'}
+                  </strong>{' '}
+                  matching{' '}
+                  <strong className="text-white">
+                    {getHistoryScopeLabel(historyDateFilter, historyCustomDate)}
+                  </strong>
+                  .
+                </p>
+                <p className="text-[11px] text-rose-200">
+                  This action permanently removes these records from MongoDB and cannot be undone.
+                  Orders outside this date range will not be affected.
+                </p>
+              </div>
+
+              {historyDateFilter === 'all' && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#F5EFEA] mb-1.5">
+                    Extra confirmation: type{' '}
+                    <span className="font-mono text-rose-300">DELETE ALL</span> to continue
+                  </label>
+                  <input
+                    type="text"
+                    value={bulkDeleteConfirmText}
+                    onChange={(e) => setBulkDeleteConfirmText(e.target.value.toUpperCase())}
+                    placeholder="DELETE ALL"
+                    className="w-full rounded-xl border border-rose-400/40 bg-[#14110F] px-3 py-2.5 text-sm font-mono uppercase text-white placeholder-stone-500 focus:border-rose-400 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={bulkDeletingOrders}
+                  onClick={() => {
+                    setBulkDeleteOpen(false);
+                    setBulkDeleteConfirmText('');
+                  }}
+                  className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-[#C9B9AC] hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    bulkDeletingOrders ||
+                    displayedHistorySummary.totalOrders === 0 ||
+                    (historyDateFilter === 'all' &&
+                      bulkDeleteConfirmText.trim() !== 'DELETE ALL')
+                  }
+                  onClick={handleConfirmBulkDeleteOrders}
+                  className="rounded-full bg-rose-600 px-5 py-2 text-xs font-bold text-white hover:bg-rose-500 disabled:opacity-40 transition"
+                >
+                  {bulkDeletingOrders
+                    ? 'Deleting...'
+                    : `Delete ${displayedHistorySummary.totalOrders} ${
+                        displayedHistorySummary.totalOrders === 1 ? 'Order' : 'Orders'
+                      }`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
