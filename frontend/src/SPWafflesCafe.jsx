@@ -3218,70 +3218,14 @@ export default function SPWafflesCafe() {
                   </div>
 
                   {paymentMethod === 'ONLINE_UPI' && (
-                    <div className="rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-4 text-xs space-y-3">
-                      <div className="text-center space-y-1">
-                        <p className="font-bold text-sm text-white">Instant Online UPI Payment</p>
-                        <p className="text-[11px] text-[#C4B5A5]">
-                          Tap below to open your UPI app with <strong className="text-[#E87A24]">₹{grandTotal}</strong> prefilled, or scan the dynamic QR.
-                        </p>
-                      </div>
-
+                    <div className="rounded-2xl border border-[#D95B00]/30 bg-[#181310] p-4 text-xs">
                       {/* Direct UPI Deep Link Button */}
                       <a
                         href={`upi://pay?pa=${encodeURIComponent(UPI_ID)}&pn=${encodeURIComponent('SP Waffles & Cafe')}&am=${grandTotal.toFixed(2)}&cu=INR`}
-                        className="flex items-center justify-center gap-2 w-full rounded-xl bg-gradient-to-r from-[#D95B00] to-[#E87A24] py-3 text-sm font-bold text-white shadow-lg hover:brightness-110 active:scale-[0.98] transition"
+                        className="flex items-center justify-center w-full rounded-xl bg-gradient-to-r from-[#D95B00] to-[#E87A24] py-3 text-sm font-bold text-white shadow-lg hover:brightness-110 active:scale-[0.98] transition"
                       >
-                        <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24">
-                          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14.5v-9l6 4.5-6 4.5z"/>
-                        </svg>
-                        <span>Pay ₹{grandTotal} via UPI App</span>
+                        <span>Pay ₹{grandTotal}</span>
                       </a>
-
-                      {/* Dynamic QR Code */}
-                      <div className="relative mx-auto w-36 h-36 rounded-xl bg-white p-2 shadow-inner flex items-center justify-center">
-                        <img
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(
-                            `upi://pay?pa=${UPI_ID}&pn=SP%20Waffles%20%26%20Cafe&am=${grandTotal.toFixed(2)}&cu=INR`
-                          )}`}
-                          alt={`UPI QR Code for ₹${grandTotal}`}
-                          className="w-full h-full object-contain"
-                          onError={(e) => {
-                            e.target.onerror = null;
-                            e.target.src = '/qr-code.jpg';
-                          }}
-                        />
-                      </div>
-
-                      {/* Copy Helpers */}
-                      <div className="grid grid-cols-2 gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard(UPI_ID, 'upi')}
-                          className="flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#241914] px-2.5 py-2 text-[11px] font-semibold text-[#F5EFEA] hover:bg-[#2F211A] transition"
-                        >
-                          <span>{copiedUPI ? '✓ Copied UPI ID' : '📋 Copy UPI ID'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard(String(grandTotal), 'amount')}
-                          className="flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#241914] px-2.5 py-2 text-[11px] font-semibold text-[#F5EFEA] hover:bg-[#2F211A] transition"
-                        >
-                          <span>{copiedAmount ? `✓ Copied ₹${grandTotal}` : `📋 Copy ₹${grandTotal}`}</span>
-                        </button>
-                      </div>
-
-                      <div className="pt-1">
-                        <label className="block text-[11px] font-medium text-[#C4B5A5] mb-1">
-                          UPI UTR / Transaction ID (Optional)
-                        </label>
-                        <input
-                          type="text"
-                          value={transactionRef}
-                          onChange={(e) => setTransactionRef(e.target.value)}
-                          placeholder="e.g. 432109876543 (last 12 digits)"
-                          className="w-full rounded-xl border border-white/15 bg-[#14110F] px-3 py-2 text-xs text-white placeholder-stone-500 focus:outline-none focus:border-[#D95B00]"
-                        />
-                      </div>
                     </div>
                   )}
                 </div>
